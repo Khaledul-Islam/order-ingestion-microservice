@@ -1,0 +1,146 @@
+# .github/workflows/ci-cd.yml
+name: CI-CD - .NET API -> Azure (Blue-Green via Slots)
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+
+env:
+  IMAGE_NAME: order-ingestion-api
+  ACR_NAME: acrname      
+  RESOURCE_GROUP: rg-orderapi  
+  WEBAPP_NAME: orderingestion 
+  SLOT_NAME: staging
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  ci:
+    name: CI - build + test + lint
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v3
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Restore
+        run: dotnet restore src/OrderIngestion/OrderIngestion.csproj
+
+      - name: Install dotnet-format (lint)
+        run: dotnet tool install -g dotnet-format || true
+
+      - name: dotnet format (code style/lint)
+        run: dotnet format --verify-no-changes src/OrderIngestion || true
+
+      - name: Build
+        run: dotnet build --no-restore -c Release src/OrderIngestion/OrderIngestion.csproj
+
+      - name: Run tests
+        run: |
+          # add test projects if any: dotnet test tests/OrderIngestion.Tests
+          echo "No tests configured"  # replace with actual test run
+
+      - name: Setup Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Login to ACR (uses OIDC + azure/login)
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }} 
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+          enable-AzPSSession: false
+
+      - name: Login to ACR (docker)
+        run: |
+          az acr login --name ${{ env.ACR_NAME }}
+
+      - name: Build and push Docker image (tag: short sha)
+        env:
+          IMAGE_TAG: ${{ github.sha }}
+        run: |
+          docker build -f src/OrderIngestion/Dockerfile -t ${{ env.ACR_NAME }}.azurecr.io/${{ env.IMAGE_NAME }}:${IMAGE_TAG} .
+          docker push ${{ env.ACR_NAME }}.azurecr.io/${{ env.IMAGE_NAME }}:${IMAGE_TAG}
+        shell: bash
+
+  cd:
+    name: CD - deploy to staging slot + swap
+    runs-on: ubuntu-latest
+    needs: ci
+    environment:
+      name: production
+      url: https://prod.com #replace
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Azure login via OIDC
+        uses: azure/login@v2
+        with:
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+          allow-no-subscriptions: false
+
+      - name: Update container setting on staging slot
+        id: update_slot
+        run: |
+          IMAGE_TAG=${{ github.sha }}
+          az webapp config container set \
+            --name ${{ env.WEBAPP_NAME }} \
+            --resource-group ${{ env.RESOURCE_GROUP }} \
+            --slot ${{ env.SLOT_NAME }} \
+            --docker-custom-image-name "${{ env.ACR_NAME }}.azurecr.io/${{ env.IMAGE_NAME }}:${IMAGE_TAG}" \
+            --docker-registry-server-url "https://${{ env.ACR_NAME }}.azurecr.io"
+
+      - name: Restart staging slot (ensure fresh container)
+        run: |
+          az webapp restart --name ${{ env.WEBAPP_NAME }} --resource-group ${{ env.RESOURCE_GROUP }} --slot ${{ env.SLOT_NAME }}
+
+      - name: Wait for staging healthcheck (smoke test)
+        run: |
+          # Example: poll health endpoint
+          for i in {1..20}; do
+            STATUS=$(curl -s -o /dev/null -w "%{http_code}" "https://${{ env.WEBAPP_NAME }}-${{ env.SLOT_NAME }}.azurewebsites.net/health" || echo "000")
+            echo "staging health code: $STATUS"
+            if [ "$STATUS" = "200" ]; then
+              echo "staging healthy"
+              exit 0
+            fi
+            sleep 3
+          done
+          echo "staging did not reach healthy state" >&2
+          exit 1
+
+      - name: Swap staging -> production (slot swap)
+        run: |
+          az webapp deployment slot swap \
+            --resource-group ${{ env.RESOURCE_GROUP }} \
+            --name ${{ env.WEBAPP_NAME }} \
+            --slot ${{ env.SLOT_NAME }} \
+            --target-slot production
+
+      - name: Post-swap healthcheck
+        run: |
+          for i in {1..12}; do
+            STATUS=$(curl -s -o /dev/null -w "%{http_code}" "https://${{ env.WEBAPP_NAME }}.azurewebsites.net/health" || echo "000")
+            echo "prod health code: $STATUS"
+            if [ "$STATUS" = "200" ]; then
+              echo "production healthy"
+              exit 0
+            fi
+            sleep 5
+          done
+          echo "production unhealthy after swap" >&2
+          # Optionally automatically rollback:
+          az webapp deployment slot swap --resource-group ${{ env.RESOURCE_GROUP }} --name ${{ env.WEBAPP_NAME }} --slot staging --target-slot production || true
+          exit 1

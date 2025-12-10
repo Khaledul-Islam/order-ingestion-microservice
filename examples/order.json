@@ -1,0 +1,22 @@
+{
+  "requestId": "d2f8b6f2-3e4b-4c6f-bd7d-1234567890ab",
+  "customer": {
+    "name": "Jane Doe",
+    "email": "jane.doe@example.com",
+    "phone": "+6512345678"
+  },
+  "items": [
+    {
+      "sku": "SKU-001",
+      "name": "Blue T-Shirt",
+      "quantity": 2,
+      "unitPrice": 19.99
+    },
+    {
+      "sku": "SKU-002",
+      "name": "Red Hat",
+      "quantity": 1,
+      "unitPrice": 9.5
+    }
+  ]
+}
